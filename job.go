@@ -429,7 +429,8 @@ func (j *Job) InvokeSimple(ctx context.Context, params map[string]string) (int64
 		return 0, nil
 	}
 
-	endpoint := "/build"
+	// Forcing buildWithParameters endpoint to handle parameters correctly
+	endpoint := "/buildWithParameters"
 	parameters, err := j.GetParameters(ctx)
 	if err != nil {
 		return 0, err
@@ -446,6 +447,10 @@ func (j *Job) InvokeSimple(ctx context.Context, params map[string]string) (int64
 		return 0, err
 	}
 
+	// Debug logging for response
+	fmt.Printf("[Jenkins API] Build Response Status: %d\n", resp.StatusCode)
+	fmt.Printf("[Jenkins API] Build Response Headers: %v\n", resp.Header)
+
 	if resp.StatusCode != 200 && resp.StatusCode != 201 {
 		return 0, fmt.Errorf("Could not invoke job %q: %s", j.GetName(), resp.Status)
 	}
@@ -454,15 +459,48 @@ func (j *Job) InvokeSimple(ctx context.Context, params map[string]string) (int64
 	if location == "" {
 		return 0, errors.New("Don't have key \"Location\" in response of header")
 	}
+	
+	fmt.Printf("[Jenkins API] Location header found: %s\n", location)
 
 	u, err := url.Parse(location)
 	if err != nil {
 		return 0, err
 	}
 
-	number, err := strconv.ParseInt(path.Base(u.Path), 10, 64)
-	if err != nil {
-		return 0, err
+	// Handle both queue items and direct build URLs
+	var number int64
+	if strings.Contains(u.Path, "queue/item") {
+		// This is a queue item URL - we need to poll for the build number
+		fmt.Printf("[Jenkins API] Queue item detected, extracting queue ID: %s\n", path.Base(u.Path))
+		queueID, err := strconv.ParseInt(path.Base(u.Path), 10, 64)
+		if err != nil {
+			return 0, err
+		}
+		// Return queue ID instead of build number - caller should handle this
+		return queueID, nil
+	} else if strings.HasSuffix(u.Path, "/") && path.Base(u.Path[:len(u.Path)-1]) == j.GetName() {
+		// Jenkins returned the job URL instead of queue/build URL
+		// Fall back to polling the queue for the latest item
+		fmt.Printf("[Jenkins API] Job URL returned instead of queue URL, polling queue for latest item\n")
+		queue, err := j.Jenkins.GetQueue(ctx)
+		if err != nil {
+			return 0, fmt.Errorf("failed to get queue: %v", err)
+		}
+		
+		// Find the most recent queue item for this job
+		tasks := queue.GetTasksForJob(j.GetName())
+		if len(tasks) == 0 {
+			return 0, errors.New("no queue items found for this job")
+		}
+		
+		// Return the queue ID of the most recent task
+		return tasks[0].Raw.ID, nil
+	} else {
+		// This is a direct build URL
+		number, err = strconv.ParseInt(path.Base(u.Path), 10, 64)
+		if err != nil {
+			return 0, err
+		}
 	}
 
 	return number, nil
@@ -517,7 +555,10 @@ func (j *Job) Invoke(ctx context.Context, files []string, skipIfRunning bool, pa
 }
 
 func (j *Job) Poll(ctx context.Context) (int, error) {
-	response, err := j.Jenkins.Requester.GetJSON(ctx, j.Base, j.Raw, nil)
+	query := map[string]string{
+		"tree": "name,builds[*],parameters[*]",
+	}
+	response, err := j.Jenkins.Requester.GetJSON(ctx, j.Base, j.Raw, query)
 	if err != nil {
 		return 0, err
 	}
